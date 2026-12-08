@@ -1,0 +1,1302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>tr('Album')</title>
+    <link rel="icon" type="image/svg+xml" href="resources/albumart.svg">
+
+    <meta http-equiv="Content-Security-Policy"
+        content="connect-src 'self' https://itunes.apple.com;
+                 img-src 'self' data: blob: file: https://*.mzstatic.com;">
+
+    <meta name="x-icue-framework-version" content="1.0.1">
+    <meta name="x-icue-restrictions" os-restrictions='["windows"]' data-restrictions='[{"device": "keyboard"}]'>
+
+    <meta name="x-icue-property" content="showInfo"
+        data-label="tr('Show Song Info')" data-type="switch" data-default="true">
+    <meta name="x-icue-property" content="backgroundColor"
+        data-label="tr('Background')" data-type="color" data-default="'#000000'">
+
+    <script type="application/json" id="x-icue-groups">
+    [
+        { "title": "tr('Display')",         "properties": ["showInfo"] },
+        { "title": "tr('Personalization')", "properties": ["backgroundColor"] }
+    ]
+    </script>
+
+    <script src="plugins/IcueWidgetApiWrapper.js"></script>
+    <script src="plugins/SimpleMediaApiWrapper.js"></script>
+
+    <style>
+    @font-face {
+        font-family: 'Saira';
+        src: url('resources/Saira-Regular.ttf') format('truetype');
+        font-weight: 100 900;
+        font-style: normal;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+        margin: 0; padding: 0;
+        width: 100%; height: 100%;
+        background: #000000;
+        overflow: hidden;
+    }
+    canvas { display: block; width: 100%; height: 100%; }
+    </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/* ============================================================ layout ==== */
+
+const DESIGN_W = 248;
+const DESIGN_H = 170;
+
+const ALBUM_X = 8;
+const ALBUM_Y = 10;
+const ALBUM_SIZE = 150;
+const ALBUM_RADIUS = 12;
+const ALBUM_EMPTY_FILL = '#212126';
+const ALBUM_BORDER = 'rgba(255,255,255,0.12)';
+
+const COL_X = 166;
+const COL_W = 72;
+
+const STATUS_ICON_SRC  = 'resources/spotify-icon.svg';
+const STATUS_ICON_TINT = '#F0ED48';
+const STATUS_LABEL     = 'Music';
+const STATUS_COLOR     = '#F0ED48';
+const STATUS_ICON_X    = 167;
+const STATUS_ICON_Y    = 10;
+const STATUS_ICON_SIZE = 17;
+const STATUS_LABEL_X   = 185;
+const STATUS_LABEL_W   = 51;
+const STATUS_CY        = 18.5;
+const STATUS_SIZE      = 15;
+
+const TITLE_Y        = 32;
+const TITLE_H        = 26;
+const TITLE_CY       = 45;
+const TITLE_SIZE     = 22;
+const TITLE_WEIGHT   = 500;
+const TITLE_COLOR    = '#FFFFFF';
+const TITLE_SKELETON = '#303237';
+
+const ARTIST_Y          = 63;
+const ARTIST_H          = 15;
+const ARTIST_CY         = 70.56;
+const ARTIST_SIZE       = 15;
+const ARTIST_COLOR      = 'rgba(255,255,255,0.75)';
+const ARTIST_SKELETON   = '#212126';
+const ARTIST_SKELETON_W = 60;
+
+const EQ_BAR_W      = 3;
+const EQ_BAR_GAP    = 2.2;
+const EQ_FIRST_X    = 217.4;
+const EQ_BASELINE   = 158;
+const EQ_MAX_H      = 13;
+const EQ_MIN_H      = 3;
+const EQ_COLOR      = '#F0ED48';
+const EQ_CLOSED     = '#5F626B';
+const EQ_IDLE       = [7, 13, 10, 11];
+const EQ_IDLE_SPEED = 26;
+
+const SCROLL_SPEED = 30;
+const MARQUEE_GAP_RATIO = 0.4;
+
+/* ==================================================== artwork lookup ==== */
+
+const ITUNES_SEARCH  = 'https://itunes.apple.com/search';
+const ITUNES_LOOKUP  = 'https://itunes.apple.com/lookup';
+
+const ART_SIZE_PX    = 600;
+const ART_LIMIT      = 50;
+const ART_TIMEOUT_MS = 6000;
+const ART_RETRY_MS   = 15000;
+const ART_MAX_TRIES  = 3;
+const ART_GOOD_SCORE = 6.0;   // stop searching once a candidate scores this high
+
+const ART_CACHE_KEY  = 'iCueAlbumArt.v1';
+const ART_CACHE_MAX  = 500;
+const ART_TTL_HIT    = 30 * 24 * 3600 * 1000;
+const ART_TTL_MISS   = 6 * 3600 * 1000;
+
+/* Accessors probed on Mediadataprovider. Names vary by iCUE build, so we try
+   every plausible one and take the first that answers. */
+const NATIVE_ART_METHODS = ['getAlbumArt', 'getAlbumArtwork', 'getArtwork', 'getThumbnail',
+                            'getCoverArt', 'getAlbumArtUrl', 'getAlbumArtPath', 'getImage'];
+const NATIVE_ART_PROPS   = ['albumArt', 'albumArtwork', 'artwork', 'thumbnail',
+                            'coverArt', 'albumArtUrl', 'image'];
+const ALBUM_METHODS      = ['getAlbumName', 'getAlbum', 'getAlbumTitle', 'getCollectionName'];
+const ALBUM_PROPS        = ['albumName', 'album', 'albumTitle'];
+
+/* Karaoke / tribute / soundalike releases dominate iTunes results for popular
+   songs. Heavy penalty rather than a hard filter, so they can still win if
+   nothing else matches at all. */
+const JUNK_RE = /\b(karaoke|tribute|made famous by|in the style of|originally performed|hit crew|backing track|cover version|instrumental version|ameritz|countdown singers|the karaoke channel|8[- ]bit|lullaby render|piano tribute|as made popular)\b/i;
+
+/* ==================================================== media provider ==== */
+
+const PLAY_POLL_MS    = 1000;
+const MEDIA_API_DEBUG = false;
+
+const PLAY_STATE_METHODS = ['getIsPlaying','getPlaying','getPlaybackStatus','getPlaybackState','getPlayState','getStatus'];
+const PLAY_STATE_PROPS   = ['isPlaying','playing','playbackStatus','playbackState','playState','status'];
+const PLAY_STATE_SIGNALS = ['isPlayingChanged','playingChanged','playbackStatusChanged','playbackStateChanged','playStateChanged','statusChanged'];
+
+/* ====================================================== text cleaning ==== */
+
+const NOISE_WORDS = new Set(['official','video','videos','videoclip','audio','lyric','lyrics','visualizer',
+    'visualiser','hd','hq','4k','8k','mv','remaster','remastered','remastering','explicit','clean','radio',
+    'edit','extended','club','mix','remix','version','live','cover','instrumental','karaoke','sped','slowed',
+    'reverb','mono','stereo','anniversary','deluxe','bonus','single','album','ep','teaser','trailer',
+    'performance','visual','topic','colour','color','coded','reaction','full','vevo','mp3','480p','720p','1080p','music']);
+
+const TAIL_FILLER = new Set(['the','a','an','of','from','and','in','at','on','with','feat','ft','featuring',
+    'edition','mixes','out','now','new','free','download','ver','v']);
+
+const STOPWORDS = new Set(['and','feat','ft','featuring','with']);
+
+const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
+const CYR = /[\u0400-\u04ff]/;
+
+/* Seeds the artistId lookup for names iTunes indexes under a different script. */
+const KNOWN_ARTIST_ALIASES = {
+    'jay chou': ['周杰倫', '周杰伦'],
+    'jj lin': ['林俊傑', '林俊杰'],
+    'eason chan': ['陳奕迅', '陈奕迅'],
+    'jolin tsai': ['蔡依林'],
+    'mayday': ['五月天'],
+    'gem': ['鄧紫棋', '邓紫棋'],
+    'g.e.m.': ['鄧紫棋', '邓紫棋'],
+    'eric chou': ['周興哲', '周兴哲'],
+    'a-lin': ['黃麗玲', '黄丽玲'],
+    'david tao': ['陶喆'],
+    'leehom wang': ['王力宏'],
+    'wang leehom': ['王力宏'],
+    'a-mei': ['張惠妹'],
+    'amei': ['張惠妹'],
+    'hebe tien': ['田馥甄'],
+    's.h.e': ['she'],
+    'tanya chua': ['蔡健雅'],
+    'crowd lu': ['盧廣仲', '卢广仲'],
+    'yoga lin': ['林宥嘉'],
+    'weibird': ['韋禮安', '韦礼安']
+};
+
+/* ============================================================= state ==== */
+
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+
+let colorBg    = '#000000';
+let showInfoOn = true;
+
+let songName   = '';
+let artistName = '';
+let albumName  = '';
+let albumArt   = null;
+
+let isPlaying      = false;
+let playStateKnown = false;
+let playPollTimer  = null;
+
+let artRequestId  = 0;
+let artTries      = 0;
+let artRetryTimer = null;
+let artDebug      = { got: '-', clean: '-', result: 'idle' };
+
+let scroll         = 0;
+let titleW         = 0;
+let titleScrolling = false;
+
+let artistScroll    = 0;
+let artistW         = 0;
+let artistScrolling = false;
+
+let marqueeGap = 0;
+
+const eqBars = EQ_IDLE.map(h => ({ current: h, target: h, speed: 0 }));
+
+let mediaApi = null;
+let apiKeys  = [];
+
+function resize() {
+    canvas.width  = canvas.offsetWidth  || DESIGN_W;
+    canvas.height = canvas.offsetHeight || DESIGN_H;
+}
+
+const statusIconImg = new Image();
+let statusIconTinted = null;
+statusIconImg.onload = () => { statusIconTinted = null; draw(); };
+statusIconImg.src = STATUS_ICON_SRC;
+
+function getStatusIcon() {
+    if (!statusIconImg.complete || !statusIconImg.naturalWidth) return null;
+    if (!STATUS_ICON_TINT) return statusIconImg;
+    if (statusIconTinted) return statusIconTinted;
+
+    const res = 128;
+    const aspect = statusIconImg.naturalWidth / statusIconImg.naturalHeight;
+    const w = aspect >= 1 ? res : Math.round(res * aspect);
+    const h = aspect >= 1 ? Math.round(res / aspect) : res;
+
+    const off = document.createElement('canvas');
+    off.width  = w;
+    off.height = h;
+    const octx = off.getContext('2d');
+    octx.drawImage(statusIconImg, 0, 0, w, h);
+    octx.globalCompositeOperation = 'source-in';
+    octx.fillStyle = STATUS_ICON_TINT;
+    octx.fillRect(0, 0, w, h);
+
+    statusIconTinted = off;
+    return off;
+}
+
+/* ================================================== string similarity ==== */
+
+function normalize(s) {
+    return String(s || '')
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/&/g, ' ')
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function tokenList(s) {
+    return normalize(s).split(' ').filter(t => t && !STOPWORDS.has(t));
+}
+
+function isAllNoise(text) {
+    const toks = normalize(text).split(' ').filter(Boolean);
+    if (!toks.length) return true;
+    return toks.every(t => NOISE_WORDS.has(t) || TAIL_FILLER.has(t) || /^\d{1,4}$/.test(t));
+}
+
+function hasNoise(text) {
+    return normalize(text).split(' ').filter(Boolean).some(t => NOISE_WORDS.has(t));
+}
+
+function stripNoiseGroups(s, aggressive) {
+    let out = String(s || '');
+    let prev;
+    do {
+        prev = out;
+        out = out.replace(/[([{]([^()[\]{}]*)[)\]}]/g, (whole, inner) => {
+            if (/^\s*(?:feat|ft|featuring|with)\b/i.test(inner)) return ' ';
+            if (isAllNoise(inner)) return ' ';
+            if (aggressive && hasNoise(inner) && normalize(inner).split(' ').length <= 4) return ' ';
+            return whole;
+        });
+    } while (out !== prev);
+    return out.replace(/\s*[([{][^)\]}]*$/, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function stripNoiseTail(s) {
+    const parts = String(s || '').split(/\s+[-\u2013\u2014|]\s+/);
+    while (parts.length > 1 && isAllNoise(parts[parts.length - 1])) parts.pop();
+    return parts.join(' - ').replace(/\s+/g, ' ').trim();
+}
+
+function cleanArtist(raw) {
+    let s = String(raw || '');
+    let prev;
+    do {
+        prev = s;
+        s = s.replace(/\s*(?:[-\u2013\u2014]\s*topic|vevo|official(?:\s+(?:channel|music|artist|audio))?|music\s*channel|records?|tv)\s*$/i, '');
+    } while (s !== prev);
+    s = s.replace(/\s+/g, ' ').trim();
+    if (s && !/\s/.test(s) && /[a-z][A-Z]/.test(s)) s = s.replace(/([a-z])([A-Z])/g, '$1 $2');
+    return s;
+}
+
+function prepareQuery(rawSong, rawArtist) {
+    let song = String(rawSong || '')
+        .replace(/[\u2018\u2019\u201B]/g, "'")
+        .replace(/[\u201C\u201D]/g, '"');
+
+    song = stripNoiseTail(song);
+
+    let artist = cleanArtist(rawArtist);
+    if (!artist) {
+        const m = song.match(/^(.{2,40}?)\s+[-\u2013\u2014|]\s+(.{2,})$/);
+        if (m) {
+            artist = cleanArtist(m[1]);
+            song   = m[2];
+        }
+    }
+
+    const kept  = stripNoiseTail(stripNoiseGroups(song, false)).trim();
+    const loose = stripNoiseTail(stripNoiseGroups(song, true)).trim();
+    return {
+        song: kept,
+        songLoose: (loose && loose !== kept) ? loose : '',
+        artist: artist.trim()
+    };
+}
+
+function diceTokens(a, b) {
+    const A = new Set(tokenList(a));
+    const B = new Set(tokenList(b));
+    if (!A.size || !B.size) return 0;
+    let shared = 0;
+    A.forEach(t => { if (B.has(t)) shared += 1; });
+    return (2 * shared) / (A.size + B.size);
+}
+
+function bigramSet(s) {
+    const flat = normalize(s).replace(/\s/g, '');
+    const out = new Set();
+    for (let i = 0; i < flat.length - 1; i += 1) out.add(flat.slice(i, i + 2));
+    return out;
+}
+
+function diceBigrams(a, b) {
+    const A = bigramSet(a);
+    const B = bigramSet(b);
+    if (!A.size || !B.size) return 0;
+    let shared = 0;
+    A.forEach(g => { if (B.has(g)) shared += 1; });
+    return (2 * shared) / (A.size + B.size);
+}
+
+/* Containment now requires real length and a size ratio, so a two-letter title
+   like "Go" no longer scores 0.85 against "Go Your Own Way". */
+function substringSim(a, b) {
+    const normA = normalize(a);
+    const normB = normalize(b);
+    if (!normA || !normB) return 0;
+    if (normA === normB) return 1;
+    if (normA.length >= 4 && normB.includes(normA) && normA.length / normB.length > 0.5) return 0.85;
+    if (normB.length >= 4 && normA.includes(normB) && normB.length / normA.length > 0.5) return 0.85;
+    return 0;
+}
+
+function similarity(a, b) {
+    return Math.max(diceTokens(a, b), diceBigrams(a, b), substringSim(a, b));
+}
+
+function scriptOf(s) {
+    if (CJK.test(s)) return 'cjk';
+    if (CYR.test(s)) return 'cyr';
+    if (/[a-z]/i.test(s)) return 'lat';
+    return 'other';
+}
+
+function scriptsDiffer(a, b) {
+    const sA = scriptOf(a);
+    const sB = scriptOf(b);
+    return (sA !== sB) && (sA !== 'other') && (sB !== 'other');
+}
+
+function upgradeArtwork(url) {
+    if (!url) return null;
+    return url.replace(/\/\d+x\d+[a-z]*\.(jpg|png)$/i, '/' + ART_SIZE_PX + 'x' + ART_SIZE_PX + 'bb.$1');
+}
+
+/* ======================================================= storefronts ==== */
+
+/* A release often exists in exactly one storefront. Pick by script, widest
+   plausible net, ordered most-likely-first.
+
+   Kana and hangul are unambiguous. Bare ideographs are not — a kanji-only
+   Japanese name like 米津玄師 is indistinguishable from Chinese by script
+   alone, so that branch returns both JP and TW in the first two slots, which
+   is what the primary search tiers actually use. */
+function storefrontsFor(text) {
+    const s = String(text || '');
+    if (/[\u3040-\u30ff]/.test(s))              return ['JP', 'US', 'GB'];
+    if (/[\uac00-\ud7af]/.test(s))              return ['KR', 'US', 'JP'];
+    if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(s)) return ['TW', 'JP', 'HK', 'CN', 'US'];
+    if (CYR.test(s))                            return ['RU', 'US', 'DE'];
+    return ['US', 'GB', 'DE', 'JP'];
+}
+
+/* =========================================================== network ==== */
+
+const inFlight = new Set();
+
+function abortArtRequests() {
+    inFlight.forEach(c => { try { c.abort(); } catch (e) { /* already done */ } });
+    inFlight.clear();
+}
+
+async function jsonFetch(url) {
+    const ctl   = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), ART_TIMEOUT_MS);
+    inFlight.add(ctl);
+    try {
+        const res = await fetch(url, { signal: ctl.signal });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return await res.json();
+    } finally {
+        clearTimeout(timer);
+        inFlight.delete(ctl);
+    }
+}
+
+function qs(params) {
+    return Object.keys(params)
+        .filter(k => params[k] !== undefined && params[k] !== null && params[k] !== '')
+        .map(k => k + '=' + encodeURIComponent(params[k]))
+        .join('&');
+}
+
+async function itunesSearch(params) {
+    const data = await jsonFetch(ITUNES_SEARCH + '?' + qs(params));
+    return Array.isArray(data.results) ? data.results : [];
+}
+
+async function itunesLookup(params) {
+    const data = await jsonFetch(ITUNES_LOOKUP + '?' + qs(params));
+    return Array.isArray(data.results) ? data.results : [];
+}
+
+/* ============================================================= cache ==== */
+
+const artCache = new Map();
+
+(function loadArtCache() {
+    try {
+        const raw = localStorage.getItem(ART_CACHE_KEY);
+        if (!raw) return;
+        const now = Date.now();
+        JSON.parse(raw).forEach(pair => {
+            const key = pair[0];
+            const val = pair[1];
+            const ttl = val.url ? ART_TTL_HIT : ART_TTL_MISS;
+            if (now - val.t < ttl) artCache.set(key, val);
+        });
+    } catch (e) { /* no storage in this host, run memory-only */ }
+})();
+
+function saveArtCache() {
+    try {
+        while (artCache.size > ART_CACHE_MAX) artCache.delete(artCache.keys().next().value);
+        localStorage.setItem(ART_CACHE_KEY, JSON.stringify(Array.from(artCache)));
+    } catch (e) { /* quota or no storage, ignore */ }
+}
+
+function cacheKey(song, artist, album) {
+    return normalize(artist) + '|' + normalize(song) + '|' + normalize(album);
+}
+
+function cacheGet(key) {
+    const hit = artCache.get(key);
+    if (!hit) return null;
+    const ttl = hit.url ? ART_TTL_HIT : ART_TTL_MISS;
+    if (Date.now() - hit.t > ttl) { artCache.delete(key); return null; }
+    artCache.delete(key); artCache.set(key, hit);   // LRU bump
+    return hit;
+}
+
+function cacheSet(key, url, matched) {
+    // Only cache remote URLs. data:/blob:/file: entries would blow the quota
+    // and are cheap to re-read from the provider anyway.
+    if (url && !/^https?:/i.test(url)) return;
+    artCache.set(key, { url: url || null, matched: matched || '', t: Date.now() });
+    saveArtCache();
+}
+
+/* ============================================ native provider artwork ==== */
+
+async function readFrom(source, methods, props) {
+    if (!source) return '';
+    for (const name of methods) {
+        if (typeof source[name] === 'function') {
+            try {
+                const v = await source[name]();
+                if (v) return String(v);
+            } catch (e) { /* try the next accessor */ }
+        }
+    }
+    for (const name of props) {
+        if (source[name]) return String(source[name]);
+    }
+    return '';
+}
+
+/* Highest-accuracy source by far: whatever the OS handed the media session.
+   Returns '' when the provider doesn't expose it. */
+let nativeStatus = '-';
+
+/* Convierte lo que devuelva getThumbnail() en algo que <img> pueda cargar. */
+function thumbToUrl(v) {
+    if (v == null) return '';
+    if (typeof v !== 'string') {
+        try { v = String(v); } catch (e) { return ''; }
+    }
+    v = v.trim();
+    if (!v) return '';
+    if (/^(data:|blob:|https?:|file:)/i.test(v)) return v;
+    const b64 = v.replace(/\s+/g, '');
+    if (b64.length >= 100 && /^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+        const mime = b64.startsWith('iVBOR') ? 'image/png'
+                   : b64.startsWith('R0lGOD') ? 'image/gif'
+                   : b64.startsWith('UklGR')  ? 'image/webp'
+                   : 'image/jpeg';
+        return 'data:' + mime + ';base64,' + b64;
+    }
+    if (/^[a-z]:[\\/]/i.test(v) || /^[\\/]/.test(v)) {
+        return 'file:///' + v.replace(/\\/g, '/').replace(/^\/+/, '');
+    }
+    return '';
+}
+
+/* iCUE expone getThumbnail con el patron asincrono (requestId + asyncResponse),
+   igual que getSongName/getArtist; por eso hay que pedirlo con request(). */
+async function readProviderThumbnail() {
+    const provider = mediaProvider();
+    if (!provider || !mediaApi || typeof provider.getThumbnail !== 'function') {
+        nativeStatus = 'sin getThumbnail';
+        return '';
+    }
+    try {
+        const raw = await mediaApi.request(provider.getThumbnail);
+        const t   = (raw == null) ? 'null' : typeof raw;
+        const str = (raw == null) ? '' : String(raw);
+        nativeStatus = t + ' len=' + str.length + ' ' + str.slice(0, 24).replace(/\s+/g, ' ');
+        return thumbToUrl(raw);
+    } catch (e) {
+        nativeStatus = 'ERR ' + (e && e.message ? e.message : e);
+        return '';
+    }
+}
+
+async function readNativeArt() {
+    const viaRequest = await readProviderThumbnail();
+    if (viaRequest) return viaRequest;
+    const sources = [mediaProvider(), mediaApi].filter(Boolean);
+    for (const src of sources) {
+        const v = await readFrom(src, NATIVE_ART_METHODS, NATIVE_ART_PROPS);
+        if (!v) continue;
+        if (/^(data:|blob:|https?:|file:)/i.test(v)) return v;
+        if (/^[A-Za-z0-9+/]{200,}={0,2}$/.test(v)) return 'data:image/png;base64,' + v;
+        if (/^[a-z]:[\\/]/i.test(v) || /^[\\/]/.test(v)) {
+            return 'file:///' + v.replace(/\\/g, '/').replace(/^\/+/, '');
+        }
+    }
+    return '';
+}
+
+async function readAlbumName() {
+    const sources = [mediaProvider(), mediaApi].filter(Boolean);
+    for (const src of sources) {
+        const v = await readFrom(src, ALBUM_METHODS, ALBUM_PROPS);
+        if (v) return v;
+    }
+    return '';
+}
+
+/* =========================================================== scoring ==== */
+
+function safeMax(list) {
+    return list.length ? Math.max.apply(null, list) : 0;   // [] would give -Infinity
+}
+
+function scoreResult(r, ctx, tier) {
+    const art = r.artworkUrl100 || r.artworkUrl60 || r.artworkUrl512 || r.artworkUrl30;
+    if (!art) return null;
+
+    const gotTrack  = r.trackName || r.collectionName || '';
+    const gotArtist = r.artistName || '';
+    const gotAlbum  = r.collectionName || '';
+
+    const trackScore  = safeMax(ctx.songs.map(w => similarity(gotTrack, w)));
+    const artistScore = ctx.names.length ? safeMax(ctx.names.map(n => similarity(gotArtist, n))) : 1;
+    const albumScore  = ctx.album ? similarity(gotAlbum, ctx.album) : 0;
+
+    const gotNorm = normalize(gotTrack);
+    const exact   = ctx.songNorms.indexOf(gotNorm) >= 0 ? 1 : 0;
+    const primary = gotNorm === ctx.songNorms[0] ? 1 : 0;
+    const junk    = JUNK_RE.test(gotArtist + ' ' + gotAlbum + ' ' + gotTrack) ? 1 : 0;
+
+    let accept;
+    if (albumScore >= 0.8)          accept = true;               // album name is decisive
+    else if (tier.ignoreArtist)     accept = trackScore >= 0.75 || exact === 1;
+    else if (!ctx.artist)           accept = trackScore >= 0.6;
+    else if (artistScore >= 0.55)   accept = trackScore >= 0.4 || ctx.songs.length === 0;
+    else if (artistScore >= 0.4)    accept = trackScore >= 0.55;
+    else                            accept = artistScore >= 0.8 && trackScore >= 0.4;
+    if (!accept) return null;
+
+    const score = primary * 2.5
+                + exact * 1.5
+                + trackScore  * 2.0
+                + artistScore * 1.5
+                + albumScore  * 1.5
+                + tier.trust
+                - junk * 5;
+
+    return { score, art, gotArtist, gotTrack, gotAlbum, tier: tier.name };
+}
+
+/* ============================================================= tiers ==== */
+
+/* Tier: album search. When the provider gives us the album name this is
+   near-exact, because album art is an album property, not a track property. */
+async function tierAlbumSearch(ctx) {
+    const out  = [];
+    const term = ((ctx.artist ? ctx.artist + ' ' : '') + ctx.album).slice(0, 60);
+    for (const country of ctx.stores.slice(0, 2)) {
+        try {
+            const rows = await itunesSearch({
+                term, media: 'music', entity: 'album', country, limit: 25
+            });
+            out.push.apply(out, rows);
+        } catch (e) { ctx.netFail = true; }
+    }
+    return out;
+}
+
+/* Tier: resolve the artist to an artistId, then pull their catalog via
+   /lookup. This removes essentially all wrong-artist noise, and it solves
+   cross-script names for free — searching "Jay Chou" on the TW store returns
+   the artistId for 周杰倫, whose catalog is already in Chinese. */
+async function tierArtistCatalog(ctx) {
+    const out   = [];
+    const seeds = [ctx.artist].concat(KNOWN_ARTIST_ALIASES[ctx.artist.toLowerCase()] || []);
+
+    for (const country of ctx.stores.slice(0, 2)) {
+        for (const seed of seeds) {
+            let artists;
+            try {
+                artists = await itunesSearch({
+                    term: seed, media: 'music', entity: 'musicArtist',
+                    attribute: 'artistTerm', country, limit: 3
+                });
+            } catch (e) { ctx.netFail = true; continue; }
+
+            for (const a of artists.slice(0, 2)) {
+                if (!a.artistId) continue;
+                if (a.artistName && ctx.names.indexOf(a.artistName) < 0) {
+                    ctx.names.push(a.artistName);   // learn the alias
+                }
+                try {
+                    const rows = await itunesLookup({
+                        id: a.artistId, entity: 'song', limit: 200, country
+                    });
+                    rows.forEach(r => {
+                        if (r.wrapperType === 'track' || r.kind === 'song') out.push(r);
+                    });
+                } catch (e) { ctx.netFail = true; }
+            }
+        }
+        if (out.length) break;
+    }
+    return out;
+}
+
+/* Tier: free-text search, fanned out across storefronts and query shapes in
+   parallel, with `attribute` set so iTunes narrows the field. */
+function textTerms(ctx, useArtist) {
+    const terms = [];
+    const add = s => {
+        s = String(s || '').trim().slice(0, 60).trim();
+        if (s && terms.indexOf(s) < 0) terms.push(s);
+    };
+    const artist = useArtist ? ctx.artist : '';
+
+    if (artist && ctx.song)      add(artist + ' ' + ctx.song);
+    if (artist && ctx.songLoose) add(artist + ' ' + ctx.songLoose);
+    if (ctx.song)                add(ctx.song);
+    if (ctx.songLoose)           add(ctx.songLoose);
+    if (artist && ctx.song) {
+        add(normalize(artist).split(' ').slice(0, 2).join(' ') + ' ' +
+            normalize(ctx.song).split(' ').slice(0, 3).join(' '));
+    }
+    return terms;
+}
+
+async function tierTextSearch(ctx, stores, useArtist) {
+    const terms = textTerms(ctx, useArtist);
+    const jobs  = [];
+
+    stores.forEach(country => terms.forEach(term => {
+        const attribute = (useArtist && ctx.artist && term.indexOf(ctx.artist) === 0)
+            ? 'mixTerm' : 'songTerm';
+        jobs.push(
+            itunesSearch({ term, media: 'music', entity: 'song', attribute,
+                           country, limit: ART_LIMIT })
+                .catch(() => { ctx.netFail = true; return []; })
+        );
+    }));
+
+    const sets = await Promise.all(jobs);
+    return [].concat.apply([], sets);
+}
+
+/* =========================================================== resolve ==== */
+
+async function resolveArtwork(rawSong, rawArtist, rawAlbum) {
+    const prepared = prepareQuery(rawSong, rawArtist);
+    const song     = prepared.song;
+    const loose    = prepared.songLoose;
+    const artist   = prepared.artist;
+    const album    = stripNoiseTail(stripNoiseGroups(String(rawAlbum || ''), false)).trim();
+
+    artDebug.clean = (artist || '?') + ' / ' + (song || '?')
+                   + (album ? ' @ ' + album : '')
+                   + (loose ? ' | ' + loose : '');
+    if (!song && !artist && !album) return null;
+
+    const songs = [song, loose].filter(Boolean);
+    const ctx = {
+        song, songLoose: loose, artist, album,
+        songs,
+        songNorms: songs.map(normalize),
+        names: artist ? [artist].concat(KNOWN_ARTIST_ALIASES[artist.toLowerCase()] || []) : [],
+        stores: storefrontsFor(artist + ' ' + song + ' ' + album),
+        netFail: false
+    };
+
+    const pool = [];
+    const consider = (rows, tier) => {
+        rows.forEach(r => {
+            const c = scoreResult(r, ctx, tier);
+            if (c) pool.push(c);
+        });
+    };
+    const best = () => pool.reduce((b, c) => (!b || c.score > b.score) ? c : b, null);
+    const finish = c => ({
+        url: upgradeArtwork(c.art),
+        matched: c.gotArtist + ' - ' + c.gotTrack,
+        source: c.tier
+    });
+
+    // Tiers run in descending order of trust. Every candidate goes into one
+    // pool rather than returning the first acceptable hit, so a weak early
+    // match can still be beaten later. We only stop early on a confident score.
+    const plan = [];
+    if (album)  plan.push({ name: 'album',   trust: 1.2, run: () => tierAlbumSearch(ctx) });
+    if (artist) plan.push({ name: 'catalog', trust: 1.5, run: () => tierArtistCatalog(ctx) });
+    plan.push({ name: 'text',   trust:  0.0, run: () => tierTextSearch(ctx, ctx.stores.slice(0, 2), true) });
+    plan.push({ name: 'text-2', trust: -0.2, run: () => tierTextSearch(ctx, ctx.stores.slice(2),    true) });
+    if (song) {
+        plan.push({ name: 'no-artist', trust: -1.5, ignoreArtist: true,
+                    run: () => tierTextSearch(ctx, ctx.stores.slice(0, 2), false) });
+    }
+
+    for (const tier of plan) {
+        let rows = [];
+        try { rows = await tier.run(); } catch (e) { ctx.netFail = true; }
+        consider(rows, tier);
+        const b = best();
+        if (b && b.score >= ART_GOOD_SCORE) return finish(b);
+    }
+
+    const b = best();
+    if (b) return finish(b);
+    return ctx.netFail ? { failed: true } : null;
+}
+
+function loadArtwork(url, requestId) {
+    const img = new Image();
+    img.onload = () => {
+        if (requestId !== artRequestId) return;
+        albumArt = img;
+        draw();
+    };
+    img.onerror = () => {
+        if (requestId !== artRequestId) return;
+        albumArt = null;
+        draw();
+    };
+    img.src = url;
+}
+
+async function updateArtwork(song, artist, album) {
+    const requestId = artRequestId + 1;
+    artRequestId = requestId;
+
+    // 1. Whatever the OS media session already has. Always correct when present.
+    let native = '';
+    try { native = await readNativeArt(); } catch (e) { /* fall through */ }
+    if (requestId !== artRequestId) return;
+    if (native) {
+        artTries = 0;
+        artDebug.result = 'NATIVE';
+        loadArtwork(native, requestId);
+        return;
+    }
+
+    // 2. Cache, including negative results.
+    const key    = cacheKey(song, artist, album);
+    const cached = cacheGet(key);
+    if (cached) {
+        artTries = 0;
+        artDebug.result = 'CACHE ' + (cached.url ? cached.matched : 'miss');
+        if (cached.url) loadArtwork(cached.url, requestId);
+        else { albumArt = null; draw(); }
+        return;
+    }
+
+    // 3. Network.
+    let result = null;
+    try {
+        result = await resolveArtwork(song, artist, album);
+    } catch (e) {
+        result = { failed: true };
+    }
+    if (requestId !== artRequestId) return;
+
+    if (result && result.url) {
+        artTries = 0;
+        artDebug.result = 'OK[' + result.source + '] ' + result.matched;
+        cacheSet(key, result.url, result.matched);
+        loadArtwork(result.url, requestId);
+        return;
+    }
+
+    const failed = !!(result && result.failed);
+    artDebug.result = failed ? 'NETWORK FAIL' : 'NO MATCH';
+    albumArt = null;
+    draw();
+
+    if (!failed) cacheSet(key, null, '');   // don't cache network errors as misses
+
+    if (failed && artTries < ART_MAX_TRIES) {
+        artTries += 1;
+        if (artRetryTimer) clearTimeout(artRetryTimer);
+        artRetryTimer = setTimeout(() => {
+            if (requestId === artRequestId) updateArtwork(song, artist, album);
+        }, ART_RETRY_MS);
+    }
+}
+
+/* ======================================================== play state ==== */
+
+function coercePlaying(value) {
+    if (typeof value === 'boolean') return value;
+    if (value === 0) return false;
+    if (value === 1) return true;
+    if (typeof value === 'string') {
+        const v = value.toLowerCase();
+        if (/\b(playing|play|started|resumed|active)\b/.test(v)) return true;
+        if (/\b(paused|pause|stopped|stop|idle|none|closed)\b/.test(v)) return false;
+    }
+    return null;
+}
+
+function mediaProvider() {
+    return (window.plugins && window.plugins.Mediadataprovider) || null;
+}
+
+async function readPlayState() {
+    const provider = mediaProvider();
+    if (!provider) return null;
+
+    const sources = [provider, mediaApi].filter(Boolean);
+    for (const source of sources) {
+        for (const name of PLAY_STATE_METHODS) {
+            if (typeof source[name] === 'function') {
+                try {
+                    const coerced = coercePlaying(await source[name]());
+                    if (coerced !== null) return coerced;
+                } catch (e) { /* try the next accessor */ }
+            }
+        }
+    }
+    for (const name of PLAY_STATE_PROPS) {
+        if (name in provider) {
+            const coerced = coercePlaying(provider[name]);
+            if (coerced !== null) return coerced;
+        }
+    }
+    return null;
+}
+
+async function refreshPlayState() {
+    const state = await readPlayState();
+    if (state === null) {
+        playStateKnown = false;
+        isPlaying = Boolean(songName);
+        return;
+    }
+    playStateKnown = true;
+    if (state !== isPlaying) {
+        isPlaying = state;
+        draw();
+    }
+}
+
+function connectPlayStateSignals() {
+    const provider = mediaProvider();
+    if (!provider) return;
+    apiKeys = [];
+    for (const key in provider) apiKeys.push(key);
+    PLAY_STATE_SIGNALS.forEach(name => {
+        const signal = provider[name];
+        if (signal && typeof signal.connect === 'function') signal.connect(refreshPlayState);
+    });
+}
+
+/* ==================================================== media plumbing ==== */
+
+function setMedia(newSong, newArtist, newAlbum) {
+    newAlbum = newAlbum || '';
+    if (newSong === songName && newArtist === artistName && newAlbum === albumName) return;
+
+    songName     = newSong;
+    artistName   = newArtist;
+    albumName    = newAlbum;
+    albumArt     = null;
+    scroll       = 0;
+    artistScroll = 0;
+    artTries     = 0;
+
+    if (artRetryTimer) clearTimeout(artRetryTimer);
+    abortArtRequests();               // kill in-flight lookups for the old track
+
+    artDebug = {
+        got: (newArtist || '?') + ' / ' + (newSong || '?') + (newAlbum ? ' @ ' + newAlbum : ''),
+        clean: '-',
+        result: 'searching'
+    };
+
+    if (!playStateKnown) isPlaying = Boolean(songName);
+
+    if (!songName && !artistName) {
+        artRequestId += 1;
+        draw();
+        return;
+    }
+    updateArtwork(songName, artistName, albumName);
+    draw();
+}
+
+let mediaSeq = 0;
+
+function fetchMedia() {
+    const ready = typeof pluginMediadataprovider_initialized !== 'undefined'
+               && pluginMediadataprovider_initialized;
+    if (!ready || !mediaProvider()) {
+        setMedia('', '', '');
+        return;
+    }
+    if (!mediaApi) mediaApi = new SimpleMediaApiWrapper(mediaProvider());
+
+    const seq = ++mediaSeq;
+    Promise.all([mediaApi.getSongName(), mediaApi.getArtist(), readAlbumName()])
+        .then(([song, artist, album]) => {
+            if (seq !== mediaSeq) return;              // a newer read already landed
+            setMedia(song || '', artist || '', album || '');
+        })
+        .catch(() => {
+            if (seq !== mediaSeq) return;
+            setMedia('', '', '');
+        });
+
+    refreshPlayState();
+}
+
+/* ========================================================== drawing ==== */
+
+function roundedRect(x, y, w, h, r) {
+    const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(x, y, w, h, radius);
+    else ctx.rect(x, y, w, h);
+}
+
+function drawAlbum(sx, sy) {
+    const x = ALBUM_X * sx;
+    const y = ALBUM_Y * sy;
+    const w = ALBUM_SIZE * sx;
+    const h = ALBUM_SIZE * sy;
+    const r = ALBUM_RADIUS * sx;
+
+    if (albumArt) {
+        ctx.save();
+        roundedRect(x, y, w, h, r);
+        ctx.clip();
+        const iw = albumArt.naturalWidth;
+        const ih = albumArt.naturalHeight;
+        let srcX = 0, srcY = 0, srcW = iw, srcH = ih;
+        if (iw > ih)      { srcW = ih; srcX = (iw - srcW) / 2; }
+        else if (iw < ih) { srcH = iw; srcY = (ih - srcH) / 2; }
+        ctx.drawImage(albumArt, srcX, srcY, srcW, srcH, x, y, w, h);
+        ctx.restore();
+        return;
+    }
+
+    ctx.fillStyle = ALBUM_EMPTY_FILL;
+    roundedRect(x, y, w, h, r);
+    ctx.fill();
+
+    const inset = 0.5 * sx;
+    ctx.strokeStyle = ALBUM_BORDER;
+    ctx.lineWidth   = 1 * sx;
+    roundedRect(x + inset, y + inset, w - 2 * inset, h - 2 * inset, r);
+    ctx.stroke();
+}
+
+function drawStatusRow(sx, sy) {
+    const icon = getStatusIcon();
+    if (icon) {
+        ctx.drawImage(icon, STATUS_ICON_X * sx, STATUS_ICON_Y * sy,
+                      STATUS_ICON_SIZE * sx, STATUS_ICON_SIZE * sy);
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(STATUS_LABEL_X * sx, (STATUS_CY - STATUS_SIZE) * sy,
+             STATUS_LABEL_W * sx, STATUS_SIZE * 2 * sy);
+    ctx.clip();
+    ctx.font          = `400 ${STATUS_SIZE * sy}px 'Saira', sans-serif`;
+    ctx.letterSpacing = '0px';
+    ctx.fillStyle     = STATUS_COLOR;
+    ctx.textAlign     = 'left';
+    ctx.textBaseline  = 'middle';
+    ctx.fillText(STATUS_LABEL, STATUS_LABEL_X * sx, STATUS_CY * sy);
+    ctx.restore();
+}
+
+function drawMarquee(text, x, top, width, height, cy, scrollPos, textWidth, scrolling) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, top, width, height);
+    ctx.clip();
+    if (scrolling) {
+        ctx.fillText(text, x - scrollPos, cy);
+        ctx.fillText(text, x - scrollPos + textWidth + marqueeGap, cy);
+    } else {
+        ctx.fillText(text, x, cy);
+    }
+    ctx.restore();
+}
+
+function drawSkeleton(sx, sy) {
+    ctx.fillStyle = TITLE_SKELETON;
+    ctx.fillRect(COL_X * sx, TITLE_Y * sy, COL_W * sx, TITLE_H * sy);
+    ctx.fillStyle = ARTIST_SKELETON;
+    ctx.fillRect(COL_X * sx, ARTIST_Y * sy, ARTIST_SKELETON_W * sx, ARTIST_H * sy);
+}
+
+function drawEqualizer(sx, sy) {
+    ctx.fillStyle = songName ? EQ_COLOR : EQ_CLOSED;
+
+    eqBars.forEach((bar, i) => {
+        const h = Math.max(EQ_MIN_H, Math.min(EQ_MAX_H, bar.current)) * sy;
+        const x = (EQ_FIRST_X + i * (EQ_BAR_W + EQ_BAR_GAP)) * sx;
+        const w = EQ_BAR_W * sx;
+        roundedRect(x, EQ_BASELINE * sy - h, w, h, w / 2);
+        ctx.fill();
+    });
+}
+
+function drawApiDebug(sy) {
+    ctx.font          = `400 ${7 * sy}px 'Saira', sans-serif`;
+    ctx.letterSpacing = '0px';
+    ctx.fillStyle     = '#FF6961';
+    ctx.textAlign     = 'left';
+    ctx.textBaseline  = 'top';
+    const lines = [
+        playStateKnown ? 'state:' + (isPlaying ? 'play' : 'pause') : 'state:UNKNOWN',
+        'got  ' + artDebug.got,
+        'clean ' + artDebug.clean,
+        'art  ' + artDebug.result,
+        'thumb ' + nativeStatus
+    ];
+    lines.slice(0, 20).forEach((line, i) => ctx.fillText(String(line).slice(0, 46), 2 * sy, (2 + i * 8) * sy));
+}
+
+function draw() {
+    const sx = canvas.width  / DESIGN_W;
+    const sy = canvas.height / DESIGN_H;
+
+    ctx.fillStyle = colorBg;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    drawAlbum(sx, sy);
+    drawStatusRow(sx, sy);
+
+    if (!showInfoOn) return;
+
+    const colX = COL_X * sx;
+    const colW = COL_W * sx;
+    marqueeGap = colW * MARQUEE_GAP_RATIO;
+
+    if (!songName && !artistName) {
+        drawSkeleton(sx, sy);
+        drawEqualizer(sx, sy);
+        if (MEDIA_API_DEBUG) drawApiDebug(sy);
+        return;
+    }
+
+    ctx.font          = `${TITLE_WEIGHT} ${TITLE_SIZE * sy}px 'Saira', sans-serif`;
+    ctx.letterSpacing = '0px';
+    ctx.fillStyle     = TITLE_COLOR;
+    ctx.textAlign     = 'left';
+    ctx.textBaseline  = 'middle';
+    titleW         = ctx.measureText(songName).width;
+    titleScrolling = titleW > colW;
+    drawMarquee(songName, colX, TITLE_Y * sy, colW, TITLE_H * sy,
+                TITLE_CY * sy, scroll, titleW, titleScrolling);
+
+    ctx.font          = `400 ${ARTIST_SIZE * sy}px 'Saira', sans-serif`;
+    ctx.letterSpacing = (0.01 * ARTIST_SIZE * sy) + 'px';
+    ctx.fillStyle     = ARTIST_COLOR;
+    ctx.textAlign     = 'left';
+    ctx.textBaseline  = 'middle';
+    artistW         = ctx.measureText(artistName).width;
+    artistScrolling = artistW > colW;
+    drawMarquee(artistName, colX, ARTIST_Y * sy, colW, ARTIST_H * sy,
+                ARTIST_CY * sy, artistScroll, artistW, artistScrolling);
+
+    drawEqualizer(sx, sy);
+    if (MEDIA_API_DEBUG) drawApiDebug(sy);
+}
+
+/* ========================================================== animation ==== */
+
+let lastTime = 0;
+
+function animateEqualizer(dt) {
+    let moved = false;
+
+    if (isPlaying) {
+        eqBars.forEach(bar => {
+            if (Math.abs(bar.current - bar.target) < 1) {
+                bar.target = EQ_MIN_H + Math.random() * (EQ_MAX_H - EQ_MIN_H);
+                bar.speed  = 26 + Math.random() * 40;
+            }
+            const diff = bar.target - bar.current;
+            if (Math.abs(diff) > 0.1) {
+                const move = Math.sign(diff) * bar.speed * (dt / 1000);
+                bar.current = Math.abs(move) >= Math.abs(diff) ? bar.target : bar.current + move;
+                moved = true;
+            }
+        });
+        return moved;
+    }
+
+    eqBars.forEach((bar, i) => {
+        bar.target = EQ_IDLE[i];
+        const diff = bar.target - bar.current;
+        if (Math.abs(diff) > 0.1) {
+            const move = Math.sign(diff) * EQ_IDLE_SPEED * (dt / 1000);
+            bar.current = Math.abs(move) >= Math.abs(diff) ? bar.target : bar.current + move;
+            moved = true;
+        } else if (bar.current !== bar.target) {
+            bar.current = bar.target;
+            moved = true;
+        }
+    });
+    return moved;
+}
+
+function loop(ts) {
+    const dt = Math.min(ts - lastTime, 100);
+    lastTime = ts;
+
+    let needsDraw = animateEqualizer(dt);
+
+    if (songName) {
+        if (titleScrolling) {
+            const period = titleW + marqueeGap;
+            scroll += SCROLL_SPEED * (dt / 1000);
+            if (scroll >= period) scroll -= period;
+            needsDraw = true;
+        }
+        if (artistScrolling) {
+            const period = artistW + marqueeGap;
+            artistScroll += SCROLL_SPEED * (dt / 1000);
+            if (artistScroll >= period) artistScroll -= period;
+            needsDraw = true;
+        }
+    }
+
+    if (needsDraw) draw();
+    requestAnimationFrame(loop);
+}
+
+/* ============================================================= wiring ==== */
+
+pluginMediadataproviderEvents = {
+    "onInitialized": onMediadataproviderInitialized
+};
+
+function onMediadataproviderInitialized() {
+    const ready = typeof pluginMediadataprovider_initialized !== 'undefined'
+               && pluginMediadataprovider_initialized;
+    if (!ready) return;
+
+    const provider = mediaProvider();
+    if (provider) {
+        if (provider.songNameChanged) provider.songNameChanged.connect(fetchMedia);
+        if (provider.artistChanged)   provider.artistChanged.connect(fetchMedia);
+        if (provider.albumChanged)    provider.albumChanged.connect(fetchMedia);
+        if (provider.albumNameChanged) provider.albumNameChanged.connect(fetchMedia);
+        connectPlayStateSignals();
+    }
+    fetchMedia();
+
+    if (playPollTimer) clearInterval(playPollTimer);
+    playPollTimer = setInterval(refreshPlayState, PLAY_POLL_MS);
+}
+
+icueEvents = {
+    "onDataUpdated":     onIcueDataUpdated,
+    "onICUEInitialized": onIcueInitialized,
+    "onUpdateRequested": () => {}
+};
+
+function onIcueDataUpdated() {
+    if (typeof showInfo !== 'undefined') showInfoOn = Boolean(showInfo);
+    if (typeof backgroundColor !== 'undefined') {
+        colorBg = backgroundColor;
+        if (document.body) document.body.style.background = colorBg;
+    }
+    draw();
+}
+
+function onIcueInitialized() { onIcueDataUpdated(); }
+
+pluginDeviceactionproviderEvents = {
+    "onInitialized": function () {
+        const provider = window.plugins && window.plugins.Deviceactionprovider;
+        if (!provider) return;
+        if (typeof device !== 'undefined' && device && device.deviceId) {
+            provider.initDevice(device.deviceId);
+        }
+        provider.dialTriggered.connect(function (actionType) {
+            const media = mediaProvider();
+            if (!media) return;
+            if (actionType === 'press') {
+                media.triggerPlayPause();
+                setTimeout(refreshPlayState, 250);
+            } else if (actionType === 'long-press') {
+                media.triggerNextTrack();
+                setTimeout(fetchMedia, 200);
+            }
+        });
+    }
+};
+
+resize();
+window.addEventListener('resize', () => { resize(); draw(); });
+
+if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => draw());
+}
+
+draw();
+requestAnimationFrame(ts => { lastTime = ts; loop(ts); });
+
+if (typeof iCUE_initialized !== 'undefined' && iCUE_initialized) onIcueInitialized();
+if (typeof pluginMediadataprovider_initialized !== 'undefined' && pluginMediadataprovider_initialized) {
+    onMediadataproviderInitialized();
+}
+if (typeof pluginDeviceactionprovider_initialized !== 'undefined' && pluginDeviceactionprovider_initialized) {
+    pluginDeviceactionproviderEvents.onInitialized();
+}
+
+setInterval(() => { if (!songName) fetchMedia(); }, 5000);
+</script>
+</body>
+</html>

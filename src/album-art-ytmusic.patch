@@ -1,0 +1,69 @@
+--- a/index.html
++++ b/index.html
+@@ -522,7 +522,54 @@
+ 
+ /* Highest-accuracy source by far: whatever the OS handed the media session.
+    Returns '' when the provider doesn't expose it. */
++let nativeStatus = '-';
++
++/* Convierte lo que devuelva getThumbnail() en algo que <img> pueda cargar. */
++function thumbToUrl(v) {
++    if (v == null) return '';
++    if (typeof v !== 'string') {
++        try { v = String(v); } catch (e) { return ''; }
++    }
++    v = v.trim();
++    if (!v) return '';
++    if (/^(data:|blob:|https?:|file:)/i.test(v)) return v;
++    const b64 = v.replace(/\s+/g, '');
++    if (b64.length >= 100 && /^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
++        const mime = b64.startsWith('iVBOR') ? 'image/png'
++                   : b64.startsWith('R0lGOD') ? 'image/gif'
++                   : b64.startsWith('UklGR')  ? 'image/webp'
++                   : 'image/jpeg';
++        return 'data:' + mime + ';base64,' + b64;
++    }
++    if (/^[a-z]:[\\/]/i.test(v) || /^[\\/]/.test(v)) {
++        return 'file:///' + v.replace(/\\/g, '/').replace(/^\/+/, '');
++    }
++    return '';
++}
++
++/* iCUE expone getThumbnail con el patron asincrono (requestId + asyncResponse),
++   igual que getSongName/getArtist; por eso hay que pedirlo con request(). */
++async function readProviderThumbnail() {
++    const provider = mediaProvider();
++    if (!provider || !mediaApi || typeof provider.getThumbnail !== 'function') {
++        nativeStatus = 'sin getThumbnail';
++        return '';
++    }
++    try {
++        const raw = await mediaApi.request(provider.getThumbnail);
++        const t   = (raw == null) ? 'null' : typeof raw;
++        const str = (raw == null) ? '' : String(raw);
++        nativeStatus = t + ' len=' + str.length + ' ' + str.slice(0, 24).replace(/\s+/g, ' ');
++        return thumbToUrl(raw);
++    } catch (e) {
++        nativeStatus = 'ERR ' + (e && e.message ? e.message : e);
++        return '';
++    }
++}
++
+ async function readNativeArt() {
++    const viaRequest = await readProviderThumbnail();
++    if (viaRequest) return viaRequest;
+     const sources = [mediaProvider(), mediaApi].filter(Boolean);
+     for (const src of sources) {
+         const v = await readFrom(src, NATIVE_ART_METHODS, NATIVE_ART_PROPS);
+@@ -1052,8 +1099,9 @@
+         playStateKnown ? 'state:' + (isPlaying ? 'play' : 'pause') : 'state:UNKNOWN',
+         'got  ' + artDebug.got,
+         'clean ' + artDebug.clean,
+-        'art  ' + artDebug.result
+-    ].concat(apiKeys);
++        'art  ' + artDebug.result,
++        'thumb ' + nativeStatus
++    ];
+     lines.slice(0, 20).forEach((line, i) => ctx.fillText(String(line).slice(0, 46), 2 * sy, (2 + i * 8) * sy));
+ }
+ 
